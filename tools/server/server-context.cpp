@@ -3006,7 +3006,7 @@ private:
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
-        if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
+        if (is_yielding && !server_task_runs_while_yielding(task.type)) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
         }
@@ -3924,9 +3924,11 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            common_spec_prof_mark(COMMON_SPEC_PROF_DRAFT_BEGIN);
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            common_spec_prof_mark(COMMON_SPEC_PROF_DRAFT_END);
         }
 
         // make checkpoints if needed
@@ -4685,7 +4687,9 @@ private:
         bool spec_ran = false;
         bool spec_ok  = true;
         queue_tasks.yield_to_queue([&]() {
+            common_spec_prof_mark(COMMON_SPEC_PROF_TGT_BEGIN);
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            common_spec_prof_mark(COMMON_SPEC_PROF_TGT_LAUNCHED);
             // When DFlash reads target features from the device buffer, queue embd-inject onto
             // ctx_dft's stream BEFORE blocking on ctx_tgt so the GPU runs embd-inject immediately
             // when ctx_tgt finishes, overlapping it with host sampling.
@@ -4693,10 +4697,13 @@ private:
                 spec_ok  = common_speculative_process(spec.get(), batch.view);
                 spec_ran = true;
             }
+            common_spec_prof_mark(COMMON_SPEC_PROF_INJECT_QUEUED);
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
+            common_spec_prof_mark(COMMON_SPEC_PROF_TGT_SYNCED);
         });
+        common_spec_prof_mark(COMMON_SPEC_PROF_YIELD_RET);
 
         if (ret != 0) {
             {
@@ -4962,6 +4969,7 @@ private:
                 } else {
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
+                common_spec_prof_mark(COMMON_SPEC_PROF_SAMPLED);
 
                 GGML_ASSERT(accepted.size() >= 1);
 
@@ -5063,6 +5071,7 @@ private:
             slot.print_timings_tg();
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
+            common_spec_prof_mark(COMMON_SPEC_PROF_ACCEPT_END);
         });
     }
 
