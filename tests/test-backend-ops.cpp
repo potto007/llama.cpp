@@ -12741,7 +12741,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_loop_ctrl(256, 40, 3));
 
-    // MMVQ (1-8 columns) and MMQ (64 columns) paths; mixed weight types and q8_1 layouts
+    // MMVQ (1-8 columns), MMQ_FEW (k >= 2048, n = 4..12), and MMQ (64 columns) paths; mixed weight types and q8_1 layouts
     for (int mode : { 0, 1, 2 }) {
         for (int64_t n : { 1, 2, 3, 4, 5, 8, 64 }) {
             test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 64, n, 256, mode));
@@ -12749,6 +12749,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, 128, 1, 512, mode));
         test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, 128, 64, 512, mode));
         test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 64, 128, 256, mode));
+        // few-row MMQ (ne00 >= 8*QK_K = 2048): reuse within same layout, layout switch D4 <-> DS4, and overwrite invalidation
+        for (int64_t n : { 5, 12 }) {
+            test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, 64, n, 2048, mode));
+            test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 64, n, 2048, mode));
+            test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, 64, n, 2048, mode));
+        }
     }
 
     // loop controller chain y = c -/+ tanh(a)*b: decode, batched decode, prefill
