@@ -2215,6 +2215,13 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
     }
 }
 
+void llama_kv_cache::set_tokens(const llama_ubatch & ubatch) {
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch.seq_id[i][0];
+        v_cells[seq_to_stream[seq_id]].seq_pos_tok_set(seq_id, ubatch.pos[i], ubatch.token[i]);
+    }
+}
+
 size_t llama_kv_cache::total_size() const {
     size_t size = 0;
 
@@ -3270,4 +3277,12 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     kv->get_prev_tokens(ubatch, n, res);
+}
+
+bool llama_kv_cache_context::set_tokens(const llama_ubatch & ubatch) const {
+    if (!ubatch.token || ubatch.is_mixed()) {
+        return false;
+    }
+    kv->set_tokens(ubatch);
+    return true;
 }
