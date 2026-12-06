@@ -115,6 +115,34 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     return data;
 }
 
+// GGML_CUDA_FATTN_SPARSE_QKV=0 restores the base route: vec decode and full f16 conversion of q8_0 / q4_0 K/V
+static inline bool ggml_cuda_fattn_sparse_qkv_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_FATTN_SPARSE_QKV");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// K/V laid out like the KV cache: one stream, each cell one contiguous row of ne[0]*ne[2] elements (all heads)
+static inline bool ggml_cuda_fattn_kv_is_cell_rows(const ggml_tensor * t) {
+    return t->ne[3] == 1 && ggml_is_contiguously_allocated(t) &&
+        t->nb[2]*ggml_blck_size(t->type) == t->ne[0]*ggml_type_size(t->type) && t->nb[1] == t->ne[2]*t->nb[2];
+}
+
+// q8_0 / q4_0 K and V (any pairing), each in the KV cache layout
+static inline bool ggml_cuda_fattn_sparse_qkv_types(const ggml_tensor * dst) {
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    auto type_ok = [](const ggml_type type) { return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0; };
+    return type_ok(K->type) && type_ok(V->type) && ggml_cuda_fattn_kv_is_cell_rows(K) && ggml_cuda_fattn_kv_is_cell_rows(V);
+}
+
+// the q4_0 rows converter is new with this route, so GGML_CUDA_FATTN_SPARSE_QKV=0 also keeps q4_0 kv_rows on the full conversion
+static inline to_fp16_rows_cuda_t ggml_cuda_fattn_get_to_fp16_rows(const ggml_type type) {
+    return type == GGML_TYPE_Q4_0 && !ggml_cuda_fattn_sparse_qkv_enabled() ? nullptr : ggml_get_to_fp16_rows_cuda(type);
+}
+
 template <int D, int nthreads>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f16(
     const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8 , const void * GGML_CUDA_RESTRICT Q_ds_v) {
@@ -1393,8 +1421,9 @@ void launch_fattn(
         ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, counts_ptr, chunk_counts_ptr, Q->ne[1], ncols1, n_kv_max, main_stream);
     }
 
-    const int32_t * conv_rows   = kv_rows ? (const int32_t *) kv_rows->data : (use_sparse ? KV_max.ptr : nullptr);
-    const int64_t   n_conv_rows = kv_rows ? ggml_nelements(kv_rows)         : (use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0);
+    const bool sparse_rows_ok = use_sparse && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_fattn_sparse_qkv_enabled();
+    const int32_t * conv_rows   = kv_rows ? (const int32_t *) kv_rows->data : (sparse_rows_ok ? KV_max.ptr : nullptr);
+    const int64_t   n_conv_rows = kv_rows ? ggml_nelements(kv_rows)         : (sparse_rows_ok ? int64_t(n_kv_max)*int64_t(n_lists) : 0);
 
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
@@ -1406,7 +1435,7 @@ void launch_fattn(
             // with kv_rows or single-stream use_sparse the kernel reads only the listed rows and row 0 (for padding), so convert only those
             const bool use_rows = conv_rows != nullptr && (kv_rows != nullptr || K->ne[3] == 1);
             const to_fp16_rows_cuda_t to_fp16_rows = use_rows && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
-                ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
+                ggml_cuda_fattn_get_to_fp16_rows(K->type) : nullptr;
             if (to_fp16_rows) {
                 to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1],
                     conv_rows, n_conv_rows, main_stream);
@@ -1448,7 +1477,7 @@ void launch_fattn(
             if (ggml_is_contiguously_allocated(V)) {
                 const bool use_rows = conv_rows != nullptr && (kv_rows != nullptr || V->ne[3] == 1);
                 const to_fp16_rows_cuda_t to_fp16_rows = use_rows && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
-                    ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
+                    ggml_cuda_fattn_get_to_fp16_rows(V->type) : nullptr;
                 if (to_fp16_rows) {
                     to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1],
                         conv_rows, n_conv_rows, main_stream);
