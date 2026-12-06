@@ -11,3 +11,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
 // add alloc deps for the fusions that need their inputs to stay alive (called from graph_optimize)
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+
+// the first of the prep nodes that the fused gated delta net at node j runs, when they are the nodes right before it, else -1
+int ggml_cuda_gdn_prep_first(int device, const ggml_cgraph * cgraph, int j);
