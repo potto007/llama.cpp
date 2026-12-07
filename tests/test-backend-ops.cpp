@@ -9320,6 +9320,122 @@ struct test_top_k : public test_case {
     }
 };
 
+struct test_set_rows_multi : public test_case {
+    const ggml_type type;
+    const ggml_type type_idx;
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const int64_t n_rows;
+    const int n_src;
+
+    std::string vars() override {
+        return VARS_TO_STR6(type, type_idx, n_embd, n_tokens, n_rows, n_src);
+    }
+
+    test_set_rows_multi(ggml_type type = GGML_TYPE_F32, ggml_type type_idx = GGML_TYPE_I64,
+            int64_t n_embd = 2048, int64_t n_tokens = 5, int64_t n_rows = 16, int n_src = 5)
+        : type(type), type_idx(type_idx), n_embd(n_embd), n_tokens(n_tokens), n_rows(n_rows), n_src(n_src) {}
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * buf = ggml_new_tensor_2d(ctx, type, n_embd*n_src, n_rows);
+        ggml_set_name(buf, "buf");
+        ggml_tensor * idxs = ggml_new_tensor_1d(ctx, type_idx, n_tokens);
+        ggml_set_name(idxs, "idxs");
+
+        const size_t block = n_embd*ggml_element_size(buf);
+        ggml_tensor * out = buf;
+        for (int s = 0; s < n_src; ++s) {
+            ggml_tensor * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_tensor * dst = ggml_view_2d(ctx, out, n_embd, n_rows, buf->nb[1], s == 0 ? 0 : block);
+            out = ggml_set_rows(ctx, dst, src, idxs);
+        }
+        // each block is a view of the previous result, which orders the writes; step back to the start of the row
+        out = ggml_view_2d(ctx, out, n_embd*n_src, n_rows, buf->nb[1], (size_t) 0 - (n_src - 1)*block);
+        out = ggml_cpy(ctx, out, ggml_new_tensor_2d(ctx, type, n_embd*n_src, n_rows));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I64 || t->type == GGML_TYPE_I32) {
+                std::vector<int64_t> ids(n_rows);
+                for (int64_t r = 0; r < n_rows; ++r) {
+                    ids[r] = r;
+                }
+                std::shuffle(ids.begin(), ids.end(), rng);
+                std::vector<int64_t> ids64(ids.begin(), ids.begin() + n_tokens);
+                std::vector<int32_t> ids32(ids.begin(), ids.begin() + n_tokens);
+                if (t->type == GGML_TYPE_I64) {
+                    ggml_backend_tensor_set(t, ids64.data(), 0, ggml_nbytes(t));
+                } else {
+                    ggml_backend_tensor_set(t, ids32.data(), 0, ggml_nbytes(t));
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+struct test_top_k_rows : public test_case {
+    const int64_t ncols;
+    const int nrows;
+    const int k;
+    const bool dep;
+
+    std::string vars() override {
+        return VARS_TO_STR4(ncols, nrows, k, dep);
+    }
+
+    test_top_k_rows(int64_t ncols = 248320, int nrows = 5, int k = 20, bool dep = false)
+        : ncols(ncols), nrows(nrows), k(k), dep(dep) {}
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, nrows);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = nullptr;
+        for (int r = 0; r < nrows; ++r) {
+            ggml_tensor * v = ggml_view_1d(ctx, a, ncols, r * a->nb[1]);
+            if (dep && r % 2 == 1) {
+                v = ggml_scale(ctx, v, 2.0f);
+            }
+            ggml_tensor * top_k = ggml_top_k(ctx, v, k);
+            ggml_tensor * vals  = ggml_get_rows(ctx, ggml_reshape_2d(ctx, v, 1, ncols), top_k);
+            ggml_tensor * sum   = ggml_sum(ctx, vals);
+            out = out ? ggml_concat(ctx, out, sum, 0) : sum;
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                std::vector<float> data(t->ne[0]);
+                for (int i = 0; i < t->ne[0]; i++) {
+                    data[i] = i;
+                }
+                std::shuffle(data.begin(), data.end(), rng);
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+            }
+        }
+    }
+};
+
 // top_k over rows like log-probabilities: distinct negative values, fewer
 // than k +inf (none for k = 1, so the expected indices are unique) and many
 // -inf (masked tokens)
@@ -15730,6 +15846,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        for (ggml_type type_idx : { GGML_TYPE_I64, GGML_TYPE_I32 }) {
+            test_cases.emplace_back(new test_set_rows_multi(type, type_idx));
+        }
+    }
+    test_cases.emplace_back(new test_set_rows_multi(GGML_TYPE_F32, GGML_TYPE_I64, 100, 3, 7, 17));
+    for (bool dep : { false, true }) {
+        test_cases.emplace_back(new test_top_k_rows(248320, 5, 20, dep));
+        test_cases.emplace_back(new test_top_k_rows(8192, 17, 8, dep));
+        test_cases.emplace_back(new test_top_k_rows(5000, 3, 32, dep));
+    }
 
     for (int i = 0; i < 20; ++i) {
         for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {
@@ -16821,6 +16948,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 5, 1, 1}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {49152, 5, 1, 1}, k));
     }
+    test_cases.emplace_back(new test_top_k_rows(248320, 5, 20, false));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {248320, 1, 1, 1}));
     test_cases.emplace_back(new test_internal_dflash2_lattice(GGML_TYPE_Q8_0, 16, 256, 5, 5, 1, 0.0f, 248320));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {248320, 5, 1, 1}));
