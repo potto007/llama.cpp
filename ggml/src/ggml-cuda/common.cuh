@@ -1595,6 +1595,11 @@ struct ggml_backend_cuda_context {
 #endif
 
     ggml_cuda_src1_cache src1_cache;
+    std::vector<const ggml_tensor *> hoisted_nodes;
+
+    bool is_hoisted(const ggml_tensor * node) const {
+        return !hoisted_nodes.empty() && std::find(hoisted_nodes.begin(), hoisted_nodes.end(), node) != hoisted_nodes.end();
+    }
 
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
