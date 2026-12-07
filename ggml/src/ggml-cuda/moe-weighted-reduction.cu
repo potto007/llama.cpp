@@ -1,16 +1,22 @@
 #include "moe-weighted-reduction.cuh"
 
-static __global__ void moe_weighted_reduction_f32(const float * __restrict__ experts,
-                                                  const float * __restrict__ expert_scale,
-                                                  const float * __restrict__ weights,
-                                                  float * __restrict__ dst,
+static __global__ void moe_weighted_reduction_f32(const float * experts_ptr,
+                                                  const float * expert_scale_ptr,
+                                                  const float * weights_ptr,
+                                                  float * dst_ptr,
                                                   const int64_t n_embd,
                                                   const int     n_expert_used) {
+    const float * GGML_CUDA_RESTRICT experts = experts_ptr;
+    const float * GGML_CUDA_RESTRICT expert_scale = expert_scale_ptr;
+    const float * GGML_CUDA_RESTRICT weights = weights_ptr;
+    float * GGML_CUDA_RESTRICT dst = dst_ptr;
+    ggml_cuda_pdl_lc();
     const int64_t token = blockIdx.x;
     const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (col >= n_embd) {
         return;
     }
+    ggml_cuda_pdl_sync();
 
     const uint64_t first_row   = (uint64_t) token * n_expert_used;
     const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
@@ -34,8 +40,8 @@ static void launch_moe_weighted_reduction(const float * experts,
                                           cudaStream_t  stream) {
     constexpr int threads = 256;
     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
-    moe_weighted_reduction_f32
-        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
+    ggml_cuda_kernel_launch(moe_weighted_reduction_f32, {blocks, dim3(threads), 0, stream},
+        experts, expert_scale, weights, dst, n_embd, n_expert_used);
 }
 
 void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
