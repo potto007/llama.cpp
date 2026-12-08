@@ -14,3 +14,6 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 
 // -1 unless the prep nodes come right before the gated delta net at j
 int ggml_cuda_gdn_prep_first(int device, const ggml_cgraph * cgraph, int j);
+
+// number of nodes in a fused hc_mix starting at node i (RMS_NORM .. DSV4_HC_PRE), else 0
+int ggml_cuda_hc_mix_len(int device, const ggml_cgraph * cgraph, int i);
