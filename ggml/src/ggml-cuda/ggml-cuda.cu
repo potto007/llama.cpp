@@ -1443,12 +1443,17 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
             n_miss += c.n_miss;
         }
         GGML_LOG_INFO("%s: src1 q8_1 reuse: %lld hits, %lld quantizations\n", __func__, (long long) n_hit, (long long) n_miss);
+        GGML_LOG_INFO("%s: src1 q8_1 prefill: %lld hits, %lld fills\n", __func__,
+            (long long) q8_1_registry.n_hit, (long long) q8_1_registry.n_fill);
     }
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
     ggml_cuda_destroy_h2d_staging(this);
     ggml_cuda_moe_router_free(*this);
+    for (void * p : q8_1_registry.chunks) {
+        CUDA_CHECK(cudaFree(p));
+    }
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
@@ -2663,6 +2668,59 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         default:
             GGML_ABORT("fatal error");
     }
+}
+
+static int ggml_cuda_mul_mat_src1_cache_layout(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm, size_t * nbytes) {
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    if (!ggml_is_quantized(src0->type) || src1->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || ggml_get_src_scale(mm, 0) != nullptr ||
+            ggml_cuda_op_mul_mat_use_fwht(mm) || ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return -1;
+    }
+    const int     cc        = ggml_cuda_info().devices[ctx.device].cc;
+    const int     warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    const int64_t ne11      = src1->ne[1];
+    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, mm, cc)) {
+        return ggml_cuda_mmq_few_src1_cache_layout(src0, src1, mm, cc, nbytes);
+    }
+    if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false) ||
+            ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false) ||
+            ggml_cuda_should_use_mmvq_f32(src0, src1, mm, cc) || !ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+        return -1;
+    }
+    *nbytes = size_t(src1->ne[3])*src1->ne[2]*ne11*GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING)*sizeof(block_q8_1)/QK8_1;
+    return GGML_CUDA_Q8_1_MMVQ;
+}
+
+void * ggml_cuda_q8_1_prefill(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i0, const ggml_tensor * t, const unsigned layouts, int * layout,
+        const int64_t view_ne0) {
+    if (!ctx.q8_1_registry.enabled || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->data == nullptr) {
+        return nullptr;
+    }
+    const int i1 = std::min(cgraph->n_nodes, i0 + 512);
+    for (int j = i0; j < i1; ++j) {
+        const ggml_tensor * mm   = cgraph->nodes[j];
+        const ggml_tensor * src1 = mm->src[1];
+        if (mm->op != GGML_OP_MUL_MAT || src1 == nullptr || src1->data != t->data || src1->type != t->type) {
+            continue;
+        }
+        const bool same = memcmp(src1->ne, t->ne, sizeof(t->ne)) == 0 && memcmp(src1->nb, t->nb, sizeof(t->nb)) == 0;
+        const bool view = view_ne0 > 0 && src1->ne[0] == view_ne0 && ggml_is_contiguous(src1) && ggml_nelements(src1) == ggml_nelements(t);
+        if (!same && !view) {
+            continue;
+        }
+        size_t nbytes = 0;
+        const int l = ggml_cuda_mul_mat_src1_cache_layout(ctx, mm, &nbytes);
+        if (l < 0) {
+            continue;
+        }
+        if ((ggml_cuda_q8_1_layout_bit(l) & layouts) == 0) {
+            return nullptr;
+        }
+        *layout = l;
+        return ctx.q8_1_registry.add(src1, l, nbytes);
+    }
+    return nullptr;
 }
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
@@ -4300,7 +4358,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             static const bool src1_cache_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_Q8_1_REUSE");
             static const bool branch_src1_cache_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_BRANCH_Q8_1_REUSE");
+            static const bool q8_1_prefill_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_Q8_1_PREFILL");
             cuda_ctx->src1_cache_release();
+            cuda_ctx->q8_1_registry.reset();
+            cuda_ctx->q8_1_registry.enabled = !src1_cache_disabled && !q8_1_prefill_disabled;
             ggml_cuda_moe_router_reset(*cuda_ctx);
             cuda_ctx->hoisted_nodes.clear();
             cuda_ctx->deferred_reduction = {};
@@ -4419,6 +4480,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         ggml_cuda_moe_router_invalidate(*cuda_ctx, cgraph->nodes[k]);
                     }
                 }
+                cuda_ctx->q8_1_registry.commit();
 
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
@@ -4449,11 +4511,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
                 cuda_ctx->src1_cache().enabled = src1_cache_on;
+                cuda_ctx->q8_1_registry.cgraph = cgraph;
+                cuda_ctx->q8_1_registry.node   = i;
                 bool ok = (node->op == GGML_OP_CUSTOM && ggml_cuda_op_internal(*cuda_ctx, node, cgraph, i))
                     || ggml_cuda_compute_forward(*cuda_ctx, node);
                 record_inner(i, i);
                 cuda_ctx->src1_cache().enabled = false;
+                cuda_ctx->q8_1_registry.cgraph = nullptr;
                 cuda_ctx->src1_cache_invalidate_if_written(node);
+                cuda_ctx->q8_1_registry.commit();
                 ggml_cuda_moe_router_invalidate(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
@@ -4476,6 +4542,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 concurrent_event           = nullptr;
             }
             cuda_ctx->src1_cache_release();
+            cuda_ctx->q8_1_registry.reset();
         }
 
 #ifdef USE_CUDA_GRAPH
