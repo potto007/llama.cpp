@@ -40,6 +40,7 @@ static __global__ void mul_mat_vec_f(
     int sample_dst;
 
     ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
     if constexpr (is_multi_token_id) {
         // Multi-token MUL_MAT_ID path, adding these in the normal path causes a perf regression for n_tokens=1 case
         token_idx  = blockIdx.z;
@@ -365,7 +366,6 @@ static __global__ void mul_mat_vec_f(
         static_assert(std::is_same_v<T, void>, "unsupported type");
     }
 
-    ggml_cuda_pdl_lc();
     float value = 0.0f;
     [[maybe_unused]] float gate_value = 0.0f;
     if constexpr (block_size > warp_size) {
