@@ -9,7 +9,6 @@ bool ggml_cuda_internal_op_supported(const ggml_tensor * op);
 // false if the node is not an internal op of this backend
 bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cgraph * cgraph = nullptr, int node_idx = -1);
 
-// Fused DFlash2 conv (side=0/1, K=2, vec4) + residual ADD + RMS_NORM + MUL(weight)
 bool ggml_cuda_internal_dflash2_conv_add_rms_norm_mul_supported(
         const ggml_tensor * conv,
         const ggml_tensor * add,
