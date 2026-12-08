@@ -5811,6 +5811,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     const bool    identity;
     const bool    gated;
     const bool    prescaled;
+    const bool    add;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5818,19 +5819,26 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR5(n_embd, n_tokens, identity, gated, prescaled);
+        return VARS_TO_STR6(n_embd, n_tokens, identity, gated, prescaled, add);
     }
 
     // gated: post = 2*sigmoid(post/hc), as qwen4exp builds it, so backends can fuse the chain
     // prescaled: post = 2*sigmoid(post), the 1/hc already folded into post, as the current qwen4exp graph builds it
     bool run_whole_graph() override { return gated; }
 
-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool prescaled = false)
-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), prescaled(prescaled) {}
+    // add: x is the sum of two block outputs, as the qwen4exp ffn builds it, so backends can fuse the ADD
+    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool prescaled = false,
+            bool add = false)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), prescaled(prescaled), add(add) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
         ggml_set_name(x, "x");
+        if (add) {
+            ggml_tensor * x2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_name(x2, "x2");
+            x = ggml_add(ctx, x, x2);
+        }
 
         ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
         ggml_set_name(residual, "residual");
@@ -13625,6 +13633,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, true, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 5, true, true, true, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 5, true, true, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true, true)); // Qwen4-Exp decode
     for (int64_t n_embd : {96, 256}) {
         for (int64_t n_tokens : {1, 64}) {
