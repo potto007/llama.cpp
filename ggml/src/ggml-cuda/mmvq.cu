@@ -1,5 +1,6 @@
 #include "mmvq.cuh"
 #include "quantize.cuh"
+#include "topk-moe.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
@@ -1763,7 +1764,8 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
     bool src1_q8_1_cached = false;
-    void * src1_q8_1_reuse = ids ? nullptr : ggml_cuda_src1_cache_get(ctx, src1, /*layout =*/ 0, nbytes_src1_q8_1, &src1_q8_1_cached);
+    void * src1_q8_1_reuse = ids ? const_cast<void *>(ggml_cuda_moe_router_q8_1(ctx, src1)) : ggml_cuda_src1_cache_get(ctx, src1, /*layout =*/ 0, nbytes_src1_q8_1, &src1_q8_1_cached);
+    src1_q8_1_cached = src1_q8_1_cached || (ids && src1_q8_1_reuse);
     ggml_cuda_pool_alloc<char> src1_q8_1_own(ctx.pool());
     char * src1_q8_1 = src1_q8_1_reuse ? (char *) src1_q8_1_reuse : src1_q8_1_own.alloc(nbytes_src1_q8_1);
     if (!src1_q8_1_cached) {
