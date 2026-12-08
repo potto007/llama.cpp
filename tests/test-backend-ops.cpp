@@ -5843,8 +5843,11 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
         ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
         ggml_set_name(residual, "residual");
 
-        ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+        ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, add ? hc + 3 : hc, n_tokens);
         ggml_set_name(post, "post");
+        if (add) {
+            post = ggml_view_2d(ctx, post, hc, n_tokens, post->nb[1], 0);
+        }
 
         if (gated) {
             ggml_tensor * gate_in = prescaled ? post : ggml_scale(ctx, post, 1.0f / (float) hc);
