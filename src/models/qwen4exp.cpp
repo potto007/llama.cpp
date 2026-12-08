@@ -776,6 +776,8 @@ public:
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
+
+    ggml_tensor * sel_all = nullptr; // the selection of every layer when the indexer picks all pools
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -870,6 +872,31 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+
+    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+
+    // flash attention requires an f16 mask
+    const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    // picking every pool keeps exactly the visible ones: a score is -inf only where the pool mask is,
+    // so the selection depends on the inputs alone and every layer shares it
+    static const bool pick_all = [] {
+        const char * env = getenv("LLAMA_QSA_PICK_ALL");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (pick_all && cparams.fused_top_k_mask && n_top_pool == n_pool) {
+        GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+        if (!inp_kpool->sel_all) {
+            ggml_tensor * vis   = ggml_cast(ctx0, inp_kpool->pool_mask, GGML_TYPE_F32);
+            ggml_tensor * top_k = ggml_top_k(ctx0, vis, n_top_pool);
+            ggml_tensor * keep  = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+            inp_kpool->sel_all  = ggml_top_k_mask(ctx0, keep, top_k, vis, inp_kpool->pool_idxs, inp_kpool->tail_idxs);
+            res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, inp_kpool->sel_all, il});
+            cb(inp_kpool->sel_all, "indexer_sel", il);
+        }
+        return inp_kpool->sel_all;
+    }
+
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
@@ -886,12 +913,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
     cb(score, "indexer_score", il);
 
-    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
-
-    // flash attention requires an f16 mask
-    const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
     // keep the cells of the live picked pools and the tail, -inf elsewhere
     // all retained cells are in the token's sequence, so the kq_mask is not needed
