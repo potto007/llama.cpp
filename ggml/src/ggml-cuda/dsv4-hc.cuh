@@ -5,8 +5,9 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 // gate_first/gate_scale_out: the first and the last node of a fused [SCALE ->] SIGMOID -> SCALE chain feeding src[2];
 // gate_first is the input SCALE, or the SIGMOID itself when the chain has no input scale
+// add: a fused ADD that produces src[0], read as the sum of its two sources (gated and identity comb only)
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
-        const ggml_tensor * gate_first = nullptr, const ggml_tensor * gate_scale_out = nullptr);
+        const ggml_tensor * gate_first = nullptr, const ggml_tensor * gate_scale_out = nullptr, const ggml_tensor * add = nullptr);
 
 // the hc mix of qwen4exp as two kernels: RMS_NORM -> MUL(norm) -> MUL_MAT(down|inject) -> SCALE -> SILU(down) -> MUL_MAT(up) -> HC_PRE(gated)
 bool ggml_cuda_hc_mix_supported(int device, int64_t n_embd, int64_t hc, int64_t n_lo, int64_t n_tokens);
