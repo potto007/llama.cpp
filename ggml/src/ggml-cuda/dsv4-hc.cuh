@@ -7,6 +7,12 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 // add: a fused ADD that produces src[0], read as the sum of its two sources (gated and identity comb only)
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * gate_scale_in = nullptr, const ggml_tensor * gate_scale_out = nullptr, const ggml_tensor * add = nullptr);
+bool ggml_cuda_dsv4_hc_post_moe_supported(const ggml_tensor * experts, const ggml_tensor * expert_scale,
+        const ggml_tensor * weights, const ggml_tensor * addend, const ggml_tensor * dst);
+void ggml_cuda_op_dsv4_hc_post_moe(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * experts, const ggml_tensor * expert_scale, const ggml_tensor * weights,
+        const ggml_tensor * addend, ggml_tensor * dst,
+        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out, bool preload_res_post = false);
 
 // each up-kernel block prefetches these into L2 once it is done, while DRAM is otherwise idle
 static constexpr int HC_MIX_PREFETCH_MAX = 4;
