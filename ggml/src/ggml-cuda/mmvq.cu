@@ -1003,7 +1003,7 @@ static __global__ void mul_mat_vec_q(
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
 // No shared memory reduction needed since each warp works alone.
-template <ggml_type type, int c_rows_per_block, bool has_fusion = false>
+template <ggml_type type, int c_rows_per_block, bool has_fusion = false, int c_tile_rows = 0>
 __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
@@ -1024,7 +1024,18 @@ static __global__ void mul_mat_vec_q_moe(
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
-    const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
+    uint32_t bx_row, bx_chan, g_chan;
+    if constexpr (c_tile_rows == 0) {
+        bx_row  = blockIdx.x;
+        bx_chan = blockIdx.y;
+        g_chan  = gridDim.y;
+    } else {
+        bx_chan = blockIdx.x / c_tile_rows;
+        bx_row  = blockIdx.y * c_tile_rows + (blockIdx.x & (c_tile_rows - 1));
+        g_chan  = gridDim.x / c_tile_rows;
+    }
+
+    const bool shared_expert = has_fusion && fusion.shared_up && bx_chan == g_chan - 1;
     if (shared_expert) {
         vx = fusion.shared_up;
         dst = fusion.shared_dst;
@@ -1055,11 +1066,11 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     const uint32_t token_idx   = threadIdx.y;
-    const int      row0        = c_rows_per_block*blockIdx.x;
+    const int      row0        = c_rows_per_block*bx_row;
     const int      blocks_per_row_x = ncols_x / qk;
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
 
-    const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
+    const uint32_t channel_dst = shared_expert ? 0 : bx_chan;
 
     if (token_idx >= ncols_dst) {
         return;
@@ -1114,7 +1125,13 @@ static __global__ void mul_mat_vec_q_moe(
 
     // Write results
     if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
-        float result = tmp[threadIdx.x];
+        float result = 0.0f;
+#pragma unroll
+        for (int i = 0; i < c_rows_per_block; ++i) {
+            if ((int) threadIdx.x == i) {
+                result = tmp[i];
+            }
+        }
         if constexpr (has_fusion) {
             const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
 
@@ -1127,7 +1144,13 @@ static __global__ void mul_mat_vec_q_moe(
                 result += x_bias[bias_idx];
             }
             if (use_gate) {
-                float gate_value = tmp_gate[threadIdx.x];
+                float gate_value = 0.0f;
+#pragma unroll
+                for (int i = 0; i < c_rows_per_block; ++i) {
+                    if ((int) threadIdx.x == i) {
+                        gate_value = tmp_gate[i];
+                    }
+                }
                 if constexpr (type == GGML_TYPE_NVFP4) {
                     if (gate_scale) {
                         gate_value *= gate_scale[channel_x];
@@ -1218,27 +1241,55 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
-    const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
-    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
-    const dim3 block_dims(warp_size, ncols_dst);
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
-
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
 
+    auto launch_cfg = [&](auto r_tag, auto fus_tag, auto t_tag) {
+        constexpr int  R = decltype(r_tag)::value;
+        constexpr bool F = decltype(fus_tag)::value;
+        constexpr int  T = decltype(t_tag)::value;
+        const int64_t nblocks_rows = (nrows_x + R - 1) / R;
+        const int     nch          = nchannels_dst + (fusion.shared_up != nullptr);
+        const dim3    block_nums   = (T == 0) ? dim3(nblocks_rows, nch) : dim3(T * nch, nblocks_rows / T);
+        const dim3    block_dims(warp_size, ncols_dst);
+        const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, R, F, T>, lp,
+            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+            stride_row_x, stride_col_y, stride_col_dst,
+            stride_channel_x, stride_channel_y, stride_channel_dst,
+            ncols_dst, ids_stride);
+    };
+
+    // Super-tile 16 row-blocks across all expert ranks so repeated experts hit L2 within the same wave.
+    // Keep R per quant within <=56 regs (Q5_K fused needs R=1; short-K Q4_K/Q5_K down uses R=4 to halve CTAs).
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+        if (nchannels_dst >= 2 && nrows_x % 64 == 0) {
+            if (has_fusion) {
+                if constexpr (type == GGML_TYPE_Q5_K) {
+                    launch_cfg(std::integral_constant<int, 1>{}, std::true_type{}, std::integral_constant<int, 16>{});
+                    return;
+                } else if constexpr (type == GGML_TYPE_Q4_K) {
+                    launch_cfg(std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 16>{});
+                    return;
+                }
+            } else {
+                const bool short_k = ncols_x / ggml_cuda_type_traits<type>::qk <= 2;
+                if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+                    if (short_k && nrows_x >= 1024) {
+                        launch_cfg(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 16>{});
+                        return;
+                    }
+                }
+                launch_cfg(std::integral_constant<int, 2>{}, std::false_type{}, std::integral_constant<int, 16>{});
+                return;
+            }
+        }
+    }
+
     if (has_fusion) {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
+        launch_cfg(std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 0>{});
     } else {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
+        launch_cfg(std::integral_constant<int, 2>{}, std::false_type{}, std::integral_constant<int, 0>{});
     }
 }
 
