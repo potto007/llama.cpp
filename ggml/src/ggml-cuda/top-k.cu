@@ -768,6 +768,7 @@ static __global__ void __launch_bounds__(top_k_radix_1blk_bs, 1) top_k_radix_sin
     int *         row_dst = dst + (size_t) row * k;
 
     ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
 
     const int  nv4      = ncols >> 2;
     const int  ntail    = ncols & 3;
@@ -1010,9 +1011,6 @@ static __global__ void __launch_bounds__(top_k_radix_1blk_bs, 1) top_k_radix_sin
             __syncthreads();
         }
     }
-
-    __syncthreads();
-    ggml_cuda_pdl_lc();
 }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
